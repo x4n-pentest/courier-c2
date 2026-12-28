@@ -53,6 +53,8 @@ enum { T_HELLO = 1, T_ACKHELLO, T_DATA, T_OUT, T_ACK, T_PING, T_PONG, T_BYE,
 #define DEAD_MS 12000
 #define HELLO_MS 2000
 #define HELLO_TRIES 60
+#define HELLO_TRIES_WEB 300
+#define HELLO_LIMIT() (g_web_mode ? HELLO_TRIES_WEB : HELLO_TRIES)
 #define OB_SIZE 8
 #define OB_MAX 64
 #define OB_LIMIT() (g_web_mode ? OB_MAX : OB_SIZE)
@@ -528,7 +530,7 @@ static void web_flush(void)
         g_wlen = 0;
 }
 
-static void web_poll(void)
+static int web_poll(void)
 {
     unsigned char resp[16384];
     char query[256];
@@ -545,6 +547,7 @@ static void web_poll(void)
         handle(resp + off, HDR_LEN + fl);
         off += HDR_LEN + fl;
     }
+    return n;
 }
 
 /* ---------- Ausgabe ---------- */
@@ -558,8 +561,12 @@ static void wait_slot(void)
         int rc;
 
         if (g_web_mode) {
+            int pr;
             web_poll();
             web_flush();
+            pr = web_poll();
+            if (pr < 0)
+                usleep(250000);            /* Webspace weg (503): nicht heizen */
             continue;
         }
         FD_ZERO(&rf);
@@ -1264,6 +1271,7 @@ int main(int argc, char **argv)
     }
 
     g_dbg = getenv("CR_DEBUG") != NULL;
+    hello_tries = HELLO_LIMIT();
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
     memset(g_streams, 0, sizeof(g_streams));
@@ -1351,7 +1359,7 @@ int main(int argc, char **argv)
             if ((unsigned long)(t - g_last_pong) > DEAD_MS) {
                 g_connected = 0;
                 g_ob_count = 0;
-                hello_tries = HELLO_TRIES;
+                hello_tries = HELLO_LIMIT();
                 g_next_hello = t;
             } else if (g_sleep_until <= t && (long)(t - g_next_ping) >= 0) {
                 q_frame(T_PING, 0, 0, NULL, 0);
@@ -1360,10 +1368,13 @@ int main(int argc, char **argv)
         }
 
         if (g_web_mode) {
+            int pr;
             web_flush();
-            web_poll();
+            pr = web_poll();
             q_transmit();
             web_flush();
+            if (pr < 0)
+                usleep(250000);            /* Webspace weg (503): nicht heizen */
         } else {
             FD_ZERO(&rf);
             if (g_icmp_mode) {

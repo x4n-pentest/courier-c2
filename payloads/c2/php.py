@@ -10,9 +10,10 @@ import struct
 
 from . import proto as P
 
-PULL_WAIT = 20          # Sekunden Long-Poll
-LIST_MS = 0.6
+PULL_WAIT = 5           # Sekunden Long-Poll (klein halten: belegt PHP-Worker)
+LIST_MS = 2.0
 MAX_PARALLEL = 32
+BACKOFF_MAX = 10.0
 
 
 class PhpTransport:
@@ -32,8 +33,11 @@ class PhpTransport:
 
     # ---------- Lifecycle ----------
     async def start(self):
+        import socket
         import aiohttp
-        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=PULL_WAIT + 15))
+        conn = aiohttp.TCPConnector(family=socket.AF_INET)   # IPv6 des Hosters ist oft kaputt
+        self.session = aiohttp.ClientSession(
+            connector=conn, timeout=aiohttp.ClientTimeout(total=PULL_WAIT + 15))
         self.running = True
         await self._probe()
         self.task = asyncio.create_task(self._loop())
@@ -50,7 +54,7 @@ class PhpTransport:
             async with self.session.get(self.base, params={"a": "ping", "k": self.key,
                                                            "sid": "0000"}) as r:
                 if (await r.text()).strip() != "ok":
-                    raise RuntimeError("Proxy antwortet nicht wie erwartet")
+                    raise RuntimeError(f"Proxy antwortet nicht wie erwartet (HTTP {r.status})")
         except Exception as exc:
             raise RuntimeError(f"PHP-Proxy nicht erreichbar: {exc}")
 
@@ -94,13 +98,14 @@ class PhpTransport:
                     "a": "pull", "k": self.key, "sid": sid, "dir": "up",
                     "t": PULL_WAIT}) as r:
                 if r.status != 200:
-                    return
+                    return False
                 data = await r.read()
                 if data:
                     print(f'[php] pull {sid} {len(data)}', flush=True)
         except (asyncio.TimeoutError, OSError, Exception):
-            return
+            return False
         self._feed(data, self.addr_for(sid))
+        return True
 
     def _feed(self, data, addr):
         off = 0
@@ -115,7 +120,7 @@ class PhpTransport:
     async def _push(self, sid):
         buf = self.outq.get(sid)
         if not buf:
-            return
+            return True
         chunk = bytes(buf[:4000])
         print(f'[php] push {sid} {len(chunk)}', flush=True)
         del buf[:len(chunk)]
@@ -123,10 +128,12 @@ class PhpTransport:
             async with self.session.post(self.base, params={
                     "a": "push", "k": self.key, "sid": sid, "dir": "down"},
                     data=chunk) as r:
-                if r.status != 200:
-                    buf[:0] = chunk            # erneut versuchen
+                if r.status == 200:
+                    return True
         except (asyncio.TimeoutError, OSError, Exception):
-            buf[:0] = chunk
+            pass
+        buf[:0] = chunk                # erneut versuchen
+        return False
 
     async def _loop(self):
         known = set()
@@ -143,14 +150,24 @@ class PhpTransport:
             await asyncio.sleep(LIST_MS)
 
     async def _pusher(self, sid):
+        backoff = 0.0
         while self.running:
             if sid in self.outq and self.outq[sid]:
-                await self._push(sid)
-                await asyncio.sleep(0.02)
+                if await self._push(sid):
+                    backoff = 0.0
+                    await asyncio.sleep(0.02)
+                else:
+                    backoff = min(backoff * 2 if backoff else 0.5, BACKOFF_MAX)
+                    await asyncio.sleep(backoff)
             else:
                 await asyncio.sleep(0.2)
 
     async def _puller(self, sid):
+        backoff = 0.0
         while self.running:
-            await self._pull(sid)
-            await asyncio.sleep(0.05)
+            if await self._pull(sid):
+                backoff = 0.0
+                await asyncio.sleep(0.05)
+            else:
+                backoff = min(backoff * 2 if backoff else 0.5, BACKOFF_MAX)
+                await asyncio.sleep(backoff)
