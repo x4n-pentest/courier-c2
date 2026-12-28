@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Courier C2</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <span class="dot" id="link"></span>
+  <h1>Courier&nbsp;C2</h1>
+  <span class="hint" id="transport"></span>
+  <span class="spacer"></span>
+  <span class="hint" id="clock"></span>
+</header>
+<main>
+  <aside>
+    <h2>Sessions</h2>
+    <div id="sessions"></div>
+    <div class="row" style="padding: 10px 12px;">
+      <button id="refresh">neu laden</button>
+      <button id="kill" class="danger">beenden</button>
+    </div>
+  </aside>
+  <div class="root">
+    <nav>
+      <button class="act" data-tab="term">Terminal</button>
+      <button data-tab="files">Dateien</button>
+      <button data-tab="pivot">Pivot</button>
+      <button data-tab="scan">Scan</button>
+      <button data-tab="agent">Agent</button>
+      <button data-tab="log">Log</button>
+    </nav>
+
+    <section class="tab act" id="tab-term">
+      <div class="row">
+        <input id="verb" placeholder="Verb oder Befehl (pwd, ls, x whoami …)" style="flex:1">
+        <button id="send" class="go">senden</button>
+        <button id="ptyopen">PTY neu</button>
+        <button id="ptyclose">PTY zu</button>
+      </div>
+      <pre id="term" tabindex="0" spellcheck="false"></pre>
+    </section>
+
+    <section class="tab" id="tab-files">
+      <div class="card">
+        <h3>Download (Agent → hier)</h3>
+        <div class="row">
+          <input id="dl-path" placeholder="C:\Users\Public\x.txt" style="flex:1">
+          <button id="dl-btn" class="go">holen</button>
+        </div>
+        <p class="hint">landet zusätzlich in <code>loot/</code> auf dem Server</p>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <h3>Upload (hier → Agent)</h3>
+        <div class="row">
+          <input id="up-path" placeholder="C:\Users\Public\werkzeug.exe" style="flex:1">
+          <input id="up-file" type="file">
+          <button id="up-btn" class="go">schicken</button>
+        </div>
+      </div>
+      <pre class="out log" id="file-log"></pre>
+    </section>
+
+    <section class="tab" id="tab-pivot">
+      <div class="grid2">
+        <div class="card">
+          <h3>Reverse SOCKS5</h3>
+          <p class="hint">proxychains4-Ziel: <code>socks5 127.0.0.1:&lt;Port&gt;</code></p>
+          <div class="row">
+            <input id="socks-port" value="1080" size="6">
+            <button id="socks-btn" class="go">starten</button>
+            <span id="socks-state" class="hint">aus</span>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Port-Forward</h3>
+          <div class="row">
+            <input id="fwd-bind" placeholder="bind 0=auto" size="10">
+            <input id="fwd-target" placeholder="10.10.10.5:445" style="flex:1">
+            <button id="fwd-btn" class="go">anlegen</button>
+          </div>
+        </div>
+      </div>
+      <table style="margin-top:12px">
+        <thead><tr><th>Name</th><th>lokal</th><th>Ziel</th><th></th></tr></thead>
+        <tbody id="fwd-list"></tbody>
+      </table>
+    </section>
+
+    <section class="tab" id="tab-scan">
+      <div class="row">
+        <input id="scan-hosts" placeholder="10.10.10.0/24 oder Hostliste" style="flex:1">
+        <input id="scan-ports" placeholder="22,80,445,8000-8100" style="flex:1">
+        <button id="scan-btn" class="go">scannen</button>
+      </div>
+      <p class="hint">CONNECT-Scan über den Agenten (nur TCP).</p>
+      <table><thead><tr><th>Host</th><th>Port</th><th>Status</th></tr></thead>
+        <tbody id="scan-list"></tbody></table>
+    </section>
+
+    <section class="tab" id="tab-agent">
+      <div class="card">
+        <h3>Agent herunterladen</h3>
+        <p class="hint">Der Client verbindet zu <code id="agent-host"></code>.</p>
+        <div class="row" id="agent-dl"></div>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <h3>Startbefehle</h3>
+        <pre class="out" id="agent-cmd"></pre>
+      </div>
+    </section>
+
+    <section class="tab" id="tab-log">
+      <pre class="out log" id="log"></pre>
+    </section>
+  </div>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

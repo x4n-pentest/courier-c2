@@ -1,0 +1,25 @@
+# --- Laufzeit ---
+loot/
+loot-cli/
+session/
+data/
+*.session
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# --- Artefakt-Builds (bewusst klein, aber reproduzierbar) ---
+!payloads/dist/
+
+# --- Testartefakte ---
+payloads/c2test.bin
+payloads/wintest.bin
+c2check.bin
+*.crpart
+
+# --- Editor/OS ---
+.DS_Store
+*.swp
+
