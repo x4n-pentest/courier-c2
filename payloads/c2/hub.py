@@ -249,6 +249,9 @@ class Hub:
             pass
 
     def send_ackhello(self, s):
+        reset = getattr(self.t, "reset", None)
+        if reset:
+            reset(s.addr)
         fr = P.Frame(P.T_ACKHELLO, 0, 0, 0, 0, _tag(s.token, 0),
                      struct.pack(">I", s.token))
         try:
@@ -258,13 +261,15 @@ class Hub:
 
     def pump(self, s):
         t = now()
+        retry = getattr(self.t, "retry", P.RETRY)
+        mtries = getattr(self.t, "tries", P.MAX_TRIES)
         if self.t.name == "icmp":
             train = bytearray()
             for it in s.out.items[:P.WINDOW]:
                 seq, fr, tries, due, sent = it
                 if sent and due > t:
                     break
-                if sent and tries >= P.MAX_TRIES:
+                if sent and tries >= mtries:
                     s.out.items.remove(it)
                     self.publish(t="warn", sid=s.short, msg=f"Frame {seq} verworfen")
                     continue
@@ -273,7 +278,7 @@ class Hub:
                 if len(train) + len(pkt) > 1400:
                     break
                 train += pkt
-                it[2], it[3], it[4] = tries + 1, t + P.RETRY, True
+                it[2], it[3], it[4] = tries + 1, t + retry, True
             if train:
                 self.t.send(bytes(train), s.addr)
             return
@@ -282,13 +287,13 @@ class Hub:
             seq, fr, tries, due, sent = it
             if sent and due > t:
                 continue
-            if sent and tries >= P.MAX_TRIES:
+            if sent and tries >= mtries:
                 s.out.items.remove(it)
                 self.publish(t="warn", sid=s.short, msg=f"Frame {seq} verworfen")
                 continue
             fr.ack = s.ack_next
             self.t.send(fr.pack(), s.addr)
-            it[2], it[3], it[4] = tries + 1, t + P.RETRY, True
+            it[2], it[3], it[4] = tries + 1, t + retry, True
 
     async def _tick(self):
         while True:

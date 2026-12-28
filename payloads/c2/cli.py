@@ -42,6 +42,7 @@ class Cli:
         self.expect = None
         self.xfer = None
         self.buf = b""
+        self.out_n = 0
         self.closed = asyncio.Event()
 
     # ---------- Transport ----------
@@ -144,6 +145,7 @@ class Cli:
                 meta = s.get("meta", {})
                 print(f"\n[+] {s['id']} {s['addr']} {meta.get('user', '')} {meta.get('os', '')}")
         elif t == "out":
+            self.out_n += 1
             if not self.in_shell:
                 os.write(1, evt.get("d", "").encode())
         elif t == "xfer":
@@ -221,6 +223,27 @@ class Cli:
         self.expect = None
         return kind, val
 
+    async def settle(self, idle=1.5, first=1.5, cap=25.0):
+        """Auf Agent-Ausgabe warten; langsame Transporte (PHP) brauchen Luft.
+
+        Kehrt zurueck, sobald mindestens `first` Sekunden vergangen sind und
+        `idle` Sekunden keine neue Ausgabe mehr kam (oder `cap` erreicht ist).
+        """
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        last = start
+        seen = self.out_n
+        while True:
+            await asyncio.sleep(0.1)
+            now = loop.time()
+            if self.out_n != seen:
+                seen = self.out_n
+                last = now
+            elif now - last >= idle and now - start >= first:
+                return
+            if now - start >= cap:
+                return
+
     async def command(self, line):
         cmd, _, arg = line.partition(" ")
         cmd = cmd.strip()
@@ -248,7 +271,7 @@ class Cli:
             return True
         if cmd in ("verb", "!"):
             await self._reply("verb " + arg)
-            await asyncio.sleep(0.4)
+            await self.settle()
             return True
         if cmd == "kill":
             await self.send("kill")
@@ -336,6 +359,7 @@ async def run(args):
             if not await cli.command(cmd.strip()):
                 break
             await asyncio.sleep(0.35)
+        await cli.settle()                 # Rest-Ausgabe noch abholen
         await cli.send("quit")
     else:
         print(HELP)

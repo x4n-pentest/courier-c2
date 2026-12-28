@@ -17,6 +17,8 @@ MAX_PARALLEL = 32
 
 class PhpTransport:
     name = "php"
+    retry = 2.0              # HTTP-RTT im Sekundenbereich: langsamer nachfassen
+    tries = 10
 
     def __init__(self, hub, base_url, key):
         self.hub = hub
@@ -63,6 +65,21 @@ class PhpTransport:
     def send(self, data, addr):
         sid = self.sid_for(addr)
         self.outq.setdefault(sid, bytearray()).extend(data)
+
+    def reset(self, addr):
+        """Frischer Handshake: alte down-Frames dieser sid verwerfen."""
+        sid = self.sid_for(addr)
+        self.outq[sid] = bytearray()
+        asyncio.ensure_future(self._clear(sid))
+
+    async def _clear(self, sid):
+        try:
+            async with self.session.get(self.base, params={
+                    "a": "clear", "k": self.key, "sid": sid, "dir": "down"}) as r:
+                await r.read()
+            print(f'[php] clear {sid}', flush=True)
+        except (asyncio.TimeoutError, OSError, Exception):
+            pass
 
     # ---------- Holen ----------
     async def _list(self):

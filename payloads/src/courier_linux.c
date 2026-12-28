@@ -44,11 +44,18 @@ enum { T_HELLO = 1, T_ACKHELLO, T_DATA, T_OUT, T_ACK, T_PING, T_PONG, T_BYE,
 #define FRAME_MAX (HDR_LEN + MAX_BODY)
 #define RETRY_MS 300
 #define MAX_TRIES 6
+/* Webtransport ist traege (HTTP-RTT im Sekundenbereich): langsamer nachfassen. */
+#define RETRY_MS_WEB 2000
+#define MAX_TRIES_WEB 10
+#define RETRY_NOW() (g_web_mode ? RETRY_MS_WEB : RETRY_MS)
+#define TRIES_NOW() (g_web_mode ? MAX_TRIES_WEB : MAX_TRIES)
 #define PING_MS 1500
 #define DEAD_MS 12000
 #define HELLO_MS 2000
 #define HELLO_TRIES 60
 #define OB_SIZE 8
+#define OB_MAX 64
+#define OB_LIMIT() (g_web_mode ? OB_MAX : OB_SIZE)
 #define MAX_SID 64
 #define RING 65536
 
@@ -67,6 +74,12 @@ static int g_wlen;
 static struct sockaddr_in g_peer;
 static unsigned char g_cid[4], g_token[4];
 static unsigned short g_seq, g_expect;
+
+/* Reorder-Puffer: ueber langsame Transporte kommen Frames auch mal vorauseilend. */
+#define RXQ_SLOTS 16
+static unsigned char g_rxq[RXQ_SLOTS][FRAME_MAX];
+static unsigned short g_rxq_len[RXQ_SLOTS];
+static unsigned short g_rxq_seq[RXQ_SLOTS];
 static int g_connected, g_die;
 static unsigned long g_last_pong, g_next_hello, g_next_ping, g_sleep_until;
 
@@ -80,7 +93,7 @@ struct slot {
     unsigned long due;
     int sent;
 };
-static struct slot g_ob[OB_SIZE];
+static struct slot g_ob[OB_MAX];
 static int g_ob_count;
 
 struct stream {
@@ -117,7 +130,7 @@ static unsigned long long fnv64(const void *p, int n)
 static int q_push(const unsigned char *frame, int len, unsigned short seq)
 {
     struct slot *s;
-    if (g_ob_count >= OB_SIZE)
+    if (g_ob_count >= OB_LIMIT())
         return 0;
     s = &g_ob[g_ob_count];
     memcpy(s->data, frame, len);
@@ -236,11 +249,11 @@ static void q_transmit(void)
     int tlen = 0;
 
     if (g_icmp_mode) {
-        for (i = 0; i < OB_SIZE && g_ob_count; i++) {
+        for (i = 0; i < OB_LIMIT() && g_ob_count; i++) {
             struct slot *s = &g_ob[0];
             if (s->sent && s->due > now_ms())
                 break;
-            if (s->sent && s->tries >= MAX_TRIES) {
+            if (s->sent && s->tries >= TRIES_NOW()) {
                 q_shift();
                 continue;
             }
@@ -249,7 +262,7 @@ static void q_transmit(void)
             memcpy(train + tlen, s->data, s->len);
             tlen += s->len;
             s->tries++;
-            s->due = now_ms() + RETRY_MS;
+            s->due = now_ms() + RETRY_NOW();
             s->sent = 1;
             q_shift();
         }
@@ -258,16 +271,16 @@ static void q_transmit(void)
         return;
     }
 
-    for (i = 0; i < OB_SIZE && g_ob_count; i++) {
+    for (i = 0; i < OB_LIMIT() && g_ob_count; i++) {
         struct slot *s = &g_ob[0];
         if (s->sent && s->due > now_ms())
             break;
-        if (s->sent && s->tries >= MAX_TRIES) {
+        if (s->sent && s->tries >= TRIES_NOW()) {
             q_shift();
             continue;
         }
         s->tries++;
-        s->due = now_ms() + RETRY_MS;
+        s->due = now_ms() + RETRY_NOW();
         s->sent = 1;
         t_send(s->data, s->len);
     }
@@ -286,6 +299,50 @@ static int g_pend_n;
 
 static void pump_rx_once(void);
 static void handle(unsigned char *f, int n);
+
+/* Frame fuer spaetere Verarbeitung puffern (heil t Reihenfolge). */
+static void rxq_put(const unsigned char *f, int n)
+{
+    int i, slot = -1;
+    unsigned short seq = (unsigned short)((f[5] << 8) | f[6]);
+
+    if (n > FRAME_MAX)
+        return;
+    for (i = 0; i < RXQ_SLOTS; i++) {
+        if (g_rxq_len[i] && g_rxq_seq[i] == seq)
+            return;                       /* schon gepuffert */
+        if (!g_rxq_len[i] && slot < 0)
+            slot = i;
+    }
+    if (slot < 0)
+        return;
+    memcpy(g_rxq[slot], f, (size_t)n);
+    g_rxq_len[slot] = (unsigned short)n;
+    g_rxq_seq[slot] = seq;
+}
+
+/* Gepufferte Frames nachziehen, solange sie in die Sequenz passen. */
+static void rxq_drain(void)
+{
+    int i, again = 1;
+
+    while (again) {
+        again = 0;
+        for (i = 0; i < RXQ_SLOTS; i++) {
+            unsigned char tmp[FRAME_MAX];
+            int n;
+
+            if (!g_rxq_len[i] || g_rxq_seq[i] != g_expect)
+                continue;
+            n = g_rxq_len[i];
+            memcpy(tmp, g_rxq[i], (size_t)n);
+            g_rxq_len[i] = 0;
+            handle(tmp, n);
+            again = 1;
+            break;
+        }
+    }
+}
 
 /* ---------- HTTP-Proxy (Web-Modus) ---------- */
 static int url_parse(const char *url)
@@ -313,6 +370,59 @@ static int url_parse(const char *url)
 }
 
 /* Ein HTTP-Gespaench. Gibt Body-Laenge zurueck oder -1. */
+/* Chunked-Transfer dekodieren (in-place). Gibt die neue Laenge zurueck. */
+static int dechunk(unsigned char *b, int n)
+{
+    int in = 0, out = 0;
+
+    while (in < n) {
+        int v = 0, digits = 0;
+
+        while (in < n) {
+            int c = b[in], d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else break;
+            v = v * 16 + d;
+            in++;
+            digits++;
+        }
+        while (in < n && b[in] != '\n') in++;   /* Chunk-Extensions/Rest */
+        if (in < n) in++;
+        if (!digits || v <= 0) break;           /* Endchunk oder Unsinn */
+        if (in + v > n) v = n - in;
+        memmove(b + out, b + in, (size_t)v);
+        out += v;
+        in += v;
+        if (in < n && b[in] == '\r') in++;
+        if (in < n && b[in] == '\n') in++;
+    }
+    return out;
+}
+
+/* Sagt der Header "Transfer-Encoding: chunked"? (case-insensitiv) */
+static int hdr_chunked(const char *h)
+{
+    static const char pat[] = "transfer-encoding:";
+    int i, j;
+
+    for (i = 0; h[i]; i++) {
+        for (j = 0; pat[j]; j++) {
+            int c = (unsigned char)h[i + j];
+            if (c >= 'A' && c <= 'Z') c += 32;
+            if (c != pat[j]) break;
+        }
+        if (!pat[j]) {
+            const char *p = h + i + j;
+            while (*p == ' ' || *p == '\t') p++;
+            if ((p[0] == 'c' || p[0] == 'C') && (p[1] == 'h' || p[1] == 'H'))
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static int http_call(const char *method, const char *query,
                      const unsigned char *body, int blen,
                      unsigned char *resp, int cap)
@@ -320,7 +430,7 @@ static int http_call(const char *method, const char *query,
     struct sockaddr_in sa;
     struct timeval tv;
     char req[1024];
-    int fd, n, hl, total = 0;
+    int fd, n, hl, total = 0, chunked = 0;
     unsigned char buf[2048];
 
     fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -350,7 +460,7 @@ static int http_call(const char *method, const char *query,
         return -1;
     }
     n = snprintf(req, sizeof(req),
-                 "%s %s%s HTTP/1.1\r\nHost: %s\r\nUser-Agent: cr\r\n"
+                 "%s %s%s HTTP/1.0\r\nHost: %s\r\nUser-Agent: cr\r\n"
                  "Connection: close\r\nContent-Length: %d\r\n\r\n",
                  method, g_web_path, query, g_web_host, blen);
     if (send(fd, req, (size_t)n, 0) != n) {
@@ -361,10 +471,12 @@ static int http_call(const char *method, const char *query,
         close(fd);
         return -1;
     }
-    /* Header bis \r\n\r\n ueberspringen */
+    /* Header bis \r\n\r\n ueberspringen, dabei fuer chunked-Erkennung mitschreiben */
     {
         static const char end[] = "\r\n\r\n";
-        int hit = 0;
+        char hdr[2048];
+        int hit = 0, hi = 0;
+
         hl = 0;
         while (hit < 4) {
             n = (int)recv(fd, buf, 1, 0);
@@ -372,12 +484,16 @@ static int http_call(const char *method, const char *query,
                 close(fd);
                 return -1;
             }
+            if (hi < (int)sizeof(hdr) - 1)
+                hdr[hi++] = (char)buf[0];
             hit = (buf[0] == end[hit]) ? hit + 1 : (buf[0] == end[0] ? 1 : 0);
             if (++hl > 4096) {
                 close(fd);
                 return -1;
             }
         }
+        hdr[hi] = '\0';
+        chunked = hdr_chunked(hdr);
     }
     for (;;) {
         n = (int)recv(fd, buf, sizeof(buf), 0);
@@ -391,6 +507,8 @@ static int http_call(const char *method, const char *query,
             break;
     }
     close(fd);
+    if (chunked)
+        total = dechunk(resp, total);
     return total;
 }
 
@@ -433,7 +551,7 @@ static void web_poll(void)
 static void wait_slot(void)
 {
     int guard = 0;
-    while (g_ob_count >= OB_SIZE && guard++ < 4000) {
+    while (g_ob_count >= OB_LIMIT() && guard++ < 4000) {
         fd_set rf;
         struct timeval tv = { 0, 2000 };
         int fd = g_icmp_mode ? g_icmp : g_sock;
@@ -452,7 +570,7 @@ static void wait_slot(void)
             pump_rx_once();
         q_transmit();
     }
-    if (g_ob_count >= OB_SIZE)
+    if (g_ob_count >= OB_LIMIT())
         q_shift();
 }
 
@@ -863,6 +981,8 @@ static void dispatch(char *line)
 {
     char full[8192], *verb = line, *arg;
 
+    if (g_dbg) fprintf(stderr, "DISPATCH[%s]\n", line);
+
     while (*verb == ' ')
         verb++;
     if (!*verb)
@@ -941,6 +1061,7 @@ static void handle(unsigned char *f, int n)
         if (!g_expect)
             g_expect = 1;
         g_ob_count = 0;
+        memset(g_rxq_len, 0, sizeof(g_rxq_len));
         send_ack();
         return;
     }
@@ -953,8 +1074,10 @@ static void handle(unsigned char *f, int n)
         return;
     if (seq != g_expect) {
         if (g_dbg) fprintf(stderr, "SEQ-DROP type=%d seq=%u exp=%u\n", type, seq, g_expect);
-        if ((short)(seq - g_expect) > 0)
+        if ((short)(seq - g_expect) > 0) {
+            rxq_put(f, n);
             return;
+        }
         send_ack();
         return;
     }
@@ -1031,6 +1154,7 @@ static void handle(unsigned char *f, int n)
         }
         break;
     }
+    rxq_drain();
 }
 
 static void pump_streams(void)
@@ -1176,7 +1300,7 @@ int main(int argc, char **argv)
         connect(g_sock, (struct sockaddr *)&g_peer, sizeof(g_peer));
     }
 
-    seed = (unsigned int)now_ms() ^ (unsigned int)getpid();
+    seed = (unsigned int)now_ms() ^ ((unsigned int)getpid() * 2654435761u);
     for (i = 0; i < 4; i++) {
         seed = seed * 1103515245u + 12345u;
         g_cid[i] = (unsigned char)(seed >> 16);

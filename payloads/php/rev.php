@@ -6,6 +6,8 @@
  * Aufrufe (alle mit k=<key> und sid=<hex>, dir=up|down):
  *   a=push  POST-Body = Frames        -> in die Queue des Paares legen
  *   a=pull  ?t=<sek>                  -> Queue abholen (Long-Poll), danach leer
+ *   a=list                            -> bekannte Agent-IDs
+ *   a=clear ?dir=up|down              -> Queue eines Paares verwerfen
  *   a=ping                            -> Lebenszeichen
  *
  * up   = Agent  -> C2
@@ -43,6 +45,12 @@ if (!is_dir($base)) {
 }
 $file = "$base/{$key}_{$sid}_{$dir}";
 $lock = "$file.lock";
+
+if ($act === 'clear') {
+    // eine Queue eines Paares verwerfen (z. B. alte Frames nach Agent-Neustart)
+    @unlink("$base/{$key}_{$sid}_" . ((($_GET['dir'] ?? '') === 'up') ? 'up' : 'down'));
+    emit('ok');
+}
 
 if ($act === 'ping') {
     emit('ok');

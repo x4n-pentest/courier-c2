@@ -201,7 +201,11 @@ beliebigen Webspace, der C2 holt dort ab. Kein Listener am Ziel, kein VPN nötig
 5. Agent: `cr.exe -w <url> <key>` bzw. `./crl -w <url> <key>`.
 
 Das Script ist eine reine Mailbox mit zwei Warteschlangen je Agent (`up`/`down`),
-Lock-Dateien, Long-Poll bis 25 s und `Content-Length` (kein chunked). Läuft ab PHP 7.4.
+Lock-Dateien, Long-Poll bis 25 s und einer Rücksetz-Aktion (`a=clear`), die alte Frames
+nach einem Agent-Neustart verwirft. Der Agent spricht HTTP/1.0 und dekodiert zusätzlich
+`chunked`, damit auch Webspace funktioniert, der das `Content-Length` aus dem Script
+verwirft; Retransmits laufen angepasst an die HTTP-Latenz (2 s, 10 Versuche).
+Läuft ab PHP 7.4.
 
 Grenzen: nur `http://`, Latenz im Sekundenbereich, Shared Hosting erlaubt wenige parallele
 PHP-Prozesse. Für Tempo UDP nehmen; für unauffällige Ziel-URLs den Proxy.
@@ -229,6 +233,7 @@ Ausgabe endet mit `ERGEBNIS: {...}` und Exit-Code 0 nur bei vollständigem Erfol
 | CLI-Zertifikatsfehler | `--ca data/control.pem` oder `--insecure` |
 | PHP: `full` | Queue-Rückstau, `q/` leeren, Agent-Intervall prüfen |
 | PHP: nichts kommt an | Rechte auf `q/`, `short_open_tag`, ModSecurity, 404 prüfen |
+| PHP: Befehle ohne Wirkung | alte Queue/Agenten: Agent neu starten (Handshake räumt `down`), `rev.php` aktuell halten |
 | Download 502 | Pfad falsch/gesperrt oder Zeitüberschreitung |
 
 ## Sicherheit
